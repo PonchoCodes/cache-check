@@ -1,0 +1,8 @@
+{
+  "name": "cache-check",
+  "owner": { "name": "Alfonso Gonzalez-Cano" },
+  "description": "Token savings for Claude Code",
+  "plugins": [
+    { "name": "cache-check", "source": "./", "description": "Compacts long Claude Code sessions sooner, trims noisy command output, and tells you when to /clear." }
+  ]
+}

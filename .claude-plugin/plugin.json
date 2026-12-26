@@ -1,0 +1,8 @@
+{
+  "name": "cache-check",
+  "description": "Compacts long Claude Code sessions sooner, trims noisy command output, and tells you when to /clear.",
+  "version": "1.0.0",
+  "author": { "name": "Alfonso Gonzalez-Cano", "url": "https://github.com/PonchoCodes" },
+  "repository": "https://github.com/PonchoCodes/cache-check",
+  "license": "MIT"
+}
