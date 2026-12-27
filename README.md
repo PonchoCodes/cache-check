@@ -23,9 +23,12 @@ You need Python 3, available as `python3`.
 
 **Trims test, build and install output.** A long `npm test` log stays in the conversation and gets re-read with every message after it. The plugin keeps the start, the end and the error lines, saves the full log to a file and tells Claude where it is. It leaves other commands alone, so `cat` and `git diff` come through whole.
 
-**Tells you when to /clear.** Plugins can't run `/clear`, so you type it. You get a message in two cases:
-- The cache has expired and the conversation is over 100K tokens. Your message is stopped once, before you pay full price to process everything again. Send it a second time and it goes through.
-- Your message shares almost no words with a conversation over 60K tokens. You see a note, and the message goes through.
+**Catches the moment you switch tasks.** The best time to `/clear` is when you finish one thing and start another, and it's the easiest moment to forget. Claude Code suggests it after you've been idle for 75 minutes. This plugin checks every message while you work, once a conversation is over 60K tokens:
+- Clearly a new task: your message is stopped once, before anything is sent. Type `/clear` and paste it, or send it again to carry on.
+- Probably a new task: you see a note, and the message goes through.
+- Same task: nothing, even if you come back after a long break.
+
+It decides from your own words, on your computer: phrases like "new task" or "moving on", how much the message shares with what you were just doing, and whether the last task ended in a "thanks" or a commit. It will sometimes be wrong, which is why sending twice always works. Plugins can't run `/clear`, so you type it.
 
 ## How much it saves
 

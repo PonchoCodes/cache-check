@@ -26,19 +26,32 @@ class Clear(unittest.TestCase):
     other = "design a poster about penguins living near volcanoes in Antarctica"
     def test_same_topic_warm(self): self.assertIsNone(self.ask(self.same))
     def test_short_followup(self): self.assertIsNone(self.ask("yes do it"))
-    def test_new_topic_note_once(self):
-        self.assertIn("systemMessage", self.ask(self.other)); self.assertIsNone(self.ask(self.other))
-    def test_small_context_quiet(self): self.assertIsNone(self.ask(self.other, context=20_000))
-    def test_cold_blocks_then_passes(self):
-        self.assertEqual(self.ask(self.same, ago=7200)["decision"], "block")
-        self.assertIsNone(self.ask(self.same, ago=7200))
+    def test_new_task_mid_session_stops_once(self):
+        first = self.ask("New task: " + self.other)
+        self.assertEqual(first["decision"], "block"); self.assertIn(self.other, first["reason"])
+        self.assertIsNone(self.ask("New task: " + self.other))
+    def test_probably_new_is_a_note(self): self.assertIn("systemMessage", self.ask(self.other))
+    def test_finished_task_then_new(self): self.assertEqual(self.ask("Perfect. Now " + self.other)["decision"], "block")
+    def test_commit_then_new(self):
+        done = {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash", "input": {"command": "git commit -m fix"}}]}}
+        self.assertEqual(self.ask(self.other, extra=[done])["decision"], "block")
+    def test_tool_output_does_not_hide_a_new_task(self):
+        noise = {"type": "user", "message": {"content": [{"type": "tool_result", "content": self.other}]}}
+        self.assertIsNotNone(self.ask(self.other, extra=[noise]))
+    def test_follow_ups_quiet(self):
+        for p in ("can you also handle expired cards", "undo that styling change", "still crashes when the card number has spaces"):
+            self.assertIsNone(self.ask(p), p)
+    def test_small_context_quiet(self): self.assertIsNone(self.ask("New task: " + self.other, context=20_000))
+    def test_back_to_old_work_after_a_break_is_quiet(self): self.assertIsNone(self.ask(self.same, ago=7200))
+    def test_new_task_after_a_break_stops(self):
+        self.assertIn("cache has expired", self.ask(self.other, ago=7200)["reason"])
     def test_five_minute_cache(self):
-        self.assertIsNone(self.ask(self.same, ago=1200)); self.assertEqual(self.ask(self.same, ago=1200, five=True)["decision"], "block")
+        self.assertIn("systemMessage", self.ask(self.other, ago=1200)); self.assertEqual(self.ask("Now " + self.other, ago=1200, five=True)["decision"], "block")
     def test_commands_and_scripts_untouched(self):
         self.assertIsNone(self.ask("/clear", ago=7200)); os.environ["CLAUDE_CODE_ENTRYPOINT"] = "sdk-cli"
-        self.assertIsNone(self.ask(self.same, ago=7200))
+        self.assertIsNone(self.ask("New task: " + self.other))
     def test_after_compaction_quiet(self):
-        self.assertIsNone(self.ask(self.other, ago=7200, extra=[{"type": "system", "subtype": "compact_boundary"}]))
+        self.assertIsNone(self.ask("New task: " + self.other, ago=7200, extra=[{"type": "system", "subtype": "compact_boundary"}]))
 
 class Trim(unittest.TestCase):
     def go(self, cmd, out): return trim_output.handle({"tool_input": {"command": cmd}, "tool_response": {"stdout": out, "stderr": "", "interrupted": False, "isImage": False}})

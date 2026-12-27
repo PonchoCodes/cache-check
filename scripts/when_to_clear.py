@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""UserPromptSubmit hook: say when /clear would save tokens.
+"""UserPromptSubmit hook: catch the moment you start a new task, so you can /clear.
 
-1. The cache has expired and the conversation is big: stop the prompt once, so
-   the user can /clear or /compact before paying to process it all again.
-   Sending the prompt a second time goes through.
-2. The prompt shares almost no words with the recent conversation: show a note.
-   The prompt still goes through.
+It scores each message on whether it starts something new: words like "new task",
+how much it shares with what you and Claude were just talking about, and whether
+the last task looks finished. Follow-ups ("also", "still", "undo that") count against it.
 
-Any error means the prompt goes through untouched.
+Clearly a new task: the message is stopped once, before anything is sent.
+Probably a new task: a note, and the message goes through.
+Same task: nothing, even after a long break.
+
+Any error means the message goes through untouched.
 """
+import hashlib
 import json
 import os
 import re
@@ -18,19 +21,33 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-COLD_MIN_CONTEXT = 100_000
-TOPIC_MIN_CONTEXT = 60_000
-TAIL_BYTES = 400_000
+MIN_CONTEXT = 60_000
+TAIL_BYTES = 2_000_000
+RECENT = 12              # how many of your messages count as "what we were just doing"
 STOP = set(
     "this that with from have what when where which would could should about there their "
     "they them then than your into just like make made need want also some more most only "
     "over very will does done dont didnt cant please thanks using used here been being were "
-    "file files code change update add fix create write read look check test tests run".split()
+    "file files code change update add fix create write read look check test tests run "
+    "build work start next task thing things lets great perfect good nice okay "
+    "para como este esta esto pero todo ahora quiero hacer tiene puede sobre cuando".split()
 )
+NEW = re.compile(
+    r"\b(?:(?:new|next|another|different|separate|unrelated) (?:task|thing|topic|project|feature|bug|issue)"
+    r"|next up|moving on|move on to|unrelated|switch(?:ing)? (?:to|gears)|let'?s (?:start|begin) (?:on|with|a)"
+    r"|on to the next|nueva tarea|otra cosa|siguiente tarea)\b", re.I)
+FOLLOW = re.compile(
+    r"^\W*(?:and|also|but|it|its|it's|that|that's|this|those|yes|yeah|yep|no|nope|why|wait|actually|still|again"
+    r"|undo|revert|instead|same|try|continue|go on|keep)\b"
+    r"|\b(?:also|too|you just|same (?:thing|error|bug|issue)|still (?:broken|failing|not|doesn'?t)|again|as before|go back to|continue with)\b", re.I)
+FINISHED = re.compile(r"^\W*(?:thanks|thank you|perfect|great|awesome|nice|works|it works|looks good|lgtm|done|all good|gracias|listo)\b", re.I)
+SHIPPED = re.compile(r"\bgit (?:commit|push|merge)\b|\bgh pr (?:create|merge)\b")
 
 
 def words(text):
-    return {w for w in re.findall(r"[a-z]{4,}", text.lower()) if w not in STOP}
+    """Content words, cut to a rough stem so 'validate' and 'validation' match."""
+    text = re.sub(r"([a-z])([A-Z])", r"\1 \2", text)
+    return {w[:5] for w in re.findall(r"[^\W\d_]{4,}", text.lower()) if w not in STOP}
 
 
 def tail_rows(path):
@@ -42,23 +59,45 @@ def tail_rows(path):
                 row = json.loads(line)
             except ValueError:
                 continue
-            if isinstance(row, dict) and not row.get("isSidechain"):
+            if isinstance(row, dict) and not row.get("isSidechain") and not row.get("isMeta"):
                 yield row
 
 
 def inspect(path):
-    """Return (context tokens, last reply time, cache lifetime, recent text)."""
-    context, last, ttl, text = 0, None, 3600, []
+    """Return (context tokens, last reply time, cache lifetime, turns).
+
+    A turn is [your message, what was said and touched, did it end in a commit].
+    Tool output is left out: it holds so many words that everything looks related.
+    """
+    context, last, ttl, turns = 0, None, 3600, []
     for row in tail_rows(path):
         if row.get("subtype") == "compact_boundary":
-            context, text = 0, []
+            context, turns = 0, []
             continue
         msg = row.get("message")
         if not isinstance(msg, dict):
             continue
-        text.append(json.dumps(msg.get("content"), ensure_ascii=False))
+        content = msg.get("content")
+        blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
+        blocks = [b for b in blocks if isinstance(b, dict)] if isinstance(blocks, list) else []
+        said = " ".join(str(b.get("text") or "") for b in blocks if b.get("type") == "text")
+        if row.get("type") == "user":
+            if said.strip() and said.strip()[0] != "<":
+                turns.append([said, "", False])
+            continue
+        if row.get("type") != "assistant":
+            continue
+        if not turns:
+            turns.append(["", "", False])
+        for b in blocks:
+            if b.get("type") == "tool_use":
+                given = b.get("input") or {}
+                said += " " + " ".join(str(given.get(k) or "") for k in ("file_path", "description", "pattern"))
+                if SHIPPED.search(str(given.get("command") or "")):
+                    turns[-1][2] = True
+        turns[-1][1] += " " + said
         use = msg.get("usage")
-        if row.get("type") != "assistant" or not isinstance(use, dict):
+        if not isinstance(use, dict):
             continue
         size = sum(use.get(k) or 0 for k in (
             "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
@@ -74,7 +113,23 @@ def inspect(path):
             last = datetime.fromisoformat(row["timestamp"].replace("Z", "+00:00")).timestamp()
         except (KeyError, ValueError):
             pass
-    return context, last, ttl, " ".join(text)
+    return context, last, ttl, turns[-RECENT:]
+
+
+def score(prompt, turns):
+    """How much this message looks like a new task. 3 or more: clearly. 2: probably."""
+    points = 0
+    if NEW.search(prompt[:200]):
+        points += 2
+    if FOLLOW.search(prompt[:200]):
+        points -= 2
+    asked = words(prompt)
+    if len(asked) >= 3 and turns:
+        shared = len(asked & words(" ".join(t[0] + " " + t[1] for t in turns))) / len(asked)
+        points += 2 if shared <= 0.2 else 1 if shared <= 0.35 else -1 if shared >= 0.6 else 0
+    if turns and (turns[-1][2] or FINISHED.search(turns[-1][0]) or FINISHED.search(prompt)):
+        points += 1
+    return points
 
 
 def once(session, kind, stamp):
@@ -94,24 +149,24 @@ def decide(data, now=None):
     prompt = (data.get("prompt") or "").strip()
     if not prompt or prompt[0] in "/<!#" or os.environ.get("CLAUDE_CODE_ENTRYPOINT", "").startswith("sdk"):
         return None
-    context, last, ttl, text = inspect(data["transcript_path"])
+    context, last, ttl, turns = inspect(data["transcript_path"])
+    if context < MIN_CONTEXT:
+        return None
+    points = score(prompt, turns)
+    cold = bool(last and now - last > ttl)
+    if points < 2 or not once(data.get("session_id"), "clear", hashlib.sha256(prompt.encode()).hexdigest()):
+        return None
     size = f"{context // 1000}K"
-    session = data.get("session_id")
-
-    if last and now - last > ttl and context >= COLD_MIN_CONTEXT and once(session, "cold", int(last)):
+    if points >= 3 or cold:
+        price = " at full price, because the cache has expired" if cold else ""
         return {"decision": "block", "reason": (
-            f"cache-check: the cache has expired, so this message would process {size} tokens again at full price.\n"
-            "New task? Type /clear first, then paste your message.\n"
-            "Same task? Send it again and it goes through.")}
-
-    asked = words(prompt)
-    if context >= TOPIC_MIN_CONTEXT and len(asked) >= 5:
-        seen = words(text)
-        if len(asked & seen) / len(asked) <= 0.2 and once(session, "topic", context // 50_000):
-            return {"systemMessage": (
-                f"cache-check: this looks like a new task, and every message still carries {size} tokens of the old one. "
-                "If you don't need it, press Esc, type /clear and send this again.")}
-    return None
+            f"cache-check: this looks like a new task. Sending it here re-reads {size} tokens of the old one{price}.\n"
+            "New task? Type /clear, then paste your message.\n"
+            "Same task? Send it again and it goes through.\n\n"
+            f"Your message:\n{prompt[:4000]}")}
+    return {"systemMessage": (
+        f"cache-check: is this a new task? This chat still carries {size} tokens of the old one. "
+        "If you don't need them, type /clear before you go on.")}
 
 
 if __name__ == "__main__":
